@@ -11,17 +11,46 @@ import {
 } from "@whiskeysockets/baileys";
 import P from "pino";
 import path from "node:path";
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
 import open from "open";
+import QRCode from "qrcode";
 
 import {
   initializeDatabase,
   storeMessage,
   storeChat,
   storeContact,
+  APP_DIR,
   type Message as DbMessage,
-} from "./database.ts";
+} from "./database.js";
 
-const AUTH_DIR = path.join(import.meta.dirname, "..", "auth_info");
+const AUTH_DIR = path.join(APP_DIR, "auth_info");
+const QR_HTML_PATH = path.join(APP_DIR, "whatsapp-qr.html");
+
+/**
+ * Render the WhatsApp pairing QR entirely on this machine — no external
+ * service. Prints an ASCII QR to stderr (visible in a terminal) and also writes
+ * a local HTML file with the QR image and opens it in the default browser.
+ * The QR string never leaves the user's computer.
+ */
+async function renderQrLocally(qr: string, logger: P.Logger): Promise<void> {
+  try {
+    const ascii = await QRCode.toString(qr, { type: "terminal", small: true });
+    process.stderr.write("\n" + ascii + "\n");
+  } catch (e) {
+    logger.warn({ err: e }, "Could not render ASCII QR");
+  }
+  try {
+    const dataUri = await QRCode.toDataURL(qr, { margin: 2, width: 320 });
+    if (!fs.existsSync(APP_DIR)) fs.mkdirSync(APP_DIR, { recursive: true });
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>WhatsApp QR</title></head><body style="margin:0;display:grid;place-items:center;height:100vh;background:#111;color:#eee;font-family:system-ui,sans-serif"><div style="text-align:center"><h2>Scan with WhatsApp</h2><p>Settings → Linked Devices → Link a device</p><img alt="WhatsApp QR" src="${dataUri}" width="320" height="320" style="background:#fff;padding:12px;border-radius:12px"></div></body></html>`;
+    fs.writeFileSync(QR_HTML_PATH, html, "utf-8");
+    await open(pathToFileURL(QR_HTML_PATH).href);
+  } catch (e) {
+    logger.error({ err: e }, "Could not render local QR HTML");
+  }
+}
 
 export type WhatsAppSocket = ReturnType<typeof makeWASocket>;
 
@@ -121,11 +150,9 @@ export async function startWhatsAppConnection(
 
       if (qr) {
         logger.info(
-          { qrCodeData: qr },
-          "QR Code Received. Copy the qrCodeData string and use a QR code generator (e.g., online website) to display and scan it with your WhatsApp app."
+          "QR code received — scan it with WhatsApp on your phone (Settings → Linked Devices → Link a device)."
         );
-        // for now we roughly open the QR code in a browser
-        await open(`https://quickchart.io/qr?text=${encodeURIComponent(qr)}`);
+        await renderQrLocally(qr, logger);
       }
 
       if (connection === "close") {

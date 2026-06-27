@@ -1,8 +1,19 @@
-import { DatabaseSync } from "node:sqlite";
+// node-sqlite3-wasm is a CommonJS module whose named exports aren't visible to
+// Node's ESM static analysis — import the default and destructure.
+import sqlite3 from "node-sqlite3-wasm";
 import path from "node:path";
+import os from "node:os";
 import fs from "node:fs";
 
-const DATA_DIR = path.join(import.meta.dirname, "..", "data");
+const { Database } = sqlite3;
+type DB = InstanceType<typeof Database>;
+
+// Store data in the user's home directory, not inside the package folder.
+// When this runs via `npx` / a global install / an MCP bundle, the package
+// directory is often read-only — writing there would fail. The home dir is
+// always writable and survives package upgrades.
+export const APP_DIR = path.join(os.homedir(), ".whatsapp-mcp-ts");
+const DATA_DIR = path.join(APP_DIR, "data");
 const DB_PATH = path.join(DATA_DIR, "whatsapp.db");
 
 export interface Chat {
@@ -24,22 +35,20 @@ export type Message = {
   chat_name?: string | null;
 };
 
-let dbInstance: DatabaseSync | null = null;
+let dbInstance: DB | null = null;
 
-function getDb(): DatabaseSync {
+function getDb(): DB {
   if (!dbInstance) {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    dbInstance = new DatabaseSync(DB_PATH);
+    dbInstance = new Database(DB_PATH);
   }
   return dbInstance;
 }
 
-export function initializeDatabase(): DatabaseSync {
+export function initializeDatabase(): DB {
   const db = getDb();
-
-  db.exec("PRAGMA journal_mode = WAL");
 
   db.exec(`
         CREATE TABLE IF NOT EXISTS chats (
@@ -62,7 +71,7 @@ export function initializeDatabase(): DatabaseSync {
         );
     `);
 
-    db.exec(`
+  db.exec(`
       CREATE TABLE IF NOT EXISTS contacts (
         jid TEXT PRIMARY KEY,
         name TEXT,
@@ -90,23 +99,21 @@ export function initializeDatabase(): DatabaseSync {
 export function storeChat(chat: Partial<Chat> & { jid: string }): void {
   const db = getDb();
   try {
-    const stmt = db.prepare(`
-            INSERT INTO chats (jid, name, last_message_time)
-            VALUES (@jid, @name, @last_message_time)
+    const lastMessageTime =
+      chat.last_message_time instanceof Date
+        ? chat.last_message_time.toISOString()
+        : chat.last_message_time === null || chat.last_message_time === undefined
+          ? null
+          : String(chat.last_message_time);
+
+    db.run(
+      `INSERT INTO chats (jid, name, last_message_time)
+            VALUES (?, ?, ?)
             ON CONFLICT(jid) DO UPDATE SET
                 name = COALESCE(excluded.name, name),
-                last_message_time = COALESCE(excluded.last_message_time, last_message_time)
-        `);
-    stmt.run({
-      jid: chat.jid,
-      name: chat.name ?? null,
-      last_message_time:
-        chat.last_message_time instanceof Date
-          ? chat.last_message_time.toISOString()
-          : chat.last_message_time === null
-            ? null
-            : String(chat.last_message_time),
-    });
+                last_message_time = COALESCE(excluded.last_message_time, last_message_time)`,
+      [chat.jid, chat.name ?? null, lastMessageTime],
+    );
   } catch (error) {
     console.error("Error storing chat:", error);
   }
@@ -117,29 +124,27 @@ export function storeMessage(message: Message): void {
   try {
     storeChat({ jid: message.chat_jid, last_message_time: message.timestamp });
 
-    const stmt = db.prepare(`
-            INSERT OR REPLACE INTO messages (id, chat_jid, sender, content, timestamp, is_from_me)
-            VALUES (@id, @chat_jid, @sender, @content, @timestamp, @is_from_me)
-        `);
+    const timestampIso = message.timestamp.toISOString();
 
-    stmt.run({
-      id: message.id,
-      chat_jid: message.chat_jid,
-      sender: message.sender ?? null,
-      content: message.content,
-      timestamp: message.timestamp.toISOString(),
-      is_from_me: message.is_from_me ? 1 : 0,
-    });
+    db.run(
+      `INSERT OR REPLACE INTO messages (id, chat_jid, sender, content, timestamp, is_from_me)
+            VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        message.id,
+        message.chat_jid,
+        message.sender ?? null,
+        message.content,
+        timestampIso,
+        message.is_from_me ? 1 : 0,
+      ],
+    );
 
-    const updateChatTimeStmt = db.prepare(`
-            UPDATE chats
-            SET last_message_time = MAX(COALESCE(last_message_time, '1970-01-01T00:00:00.000Z'), @timestamp)
-            WHERE jid = @jid
-        `);
-    updateChatTimeStmt.run({
-      timestamp: message.timestamp.toISOString(),
-      jid: message.chat_jid,
-    });
+    db.run(
+      `UPDATE chats
+            SET last_message_time = MAX(COALESCE(last_message_time, '1970-01-01T00:00:00.000Z'), ?)
+            WHERE jid = ?`,
+      [timestampIso, message.chat_jid],
+    );
   } catch (error) {
     console.error("Error storing message:", error);
   }
@@ -175,7 +180,9 @@ function rowToChat(row: any): Chat {
     last_message: row.last_message,
     last_sender: row.last_sender,
     last_is_from_me:
-      row.last_is_from_me !== null ? Boolean(row.last_is_from_me) : null,
+      row.last_is_from_me !== null && row.last_is_from_me !== undefined
+        ? Boolean(row.last_is_from_me)
+        : null,
   };
 }
 
@@ -187,16 +194,16 @@ export function getMessages(
   const db = getDb();
   try {
     const offset = page * limit;
-    const stmt = db.prepare(`
-            SELECT m.*, c.name as chat_name
+    const rows = db.all(
+      `SELECT m.*, c.name as chat_name
             FROM messages m
             JOIN chats c ON m.chat_jid = c.jid
-            WHERE m.chat_jid = ? -- Positional parameter 1
+            WHERE m.chat_jid = ?
             ORDER BY m.timestamp DESC
-            LIMIT ?             -- Positional parameter 2
-            OFFSET ?            -- Positional parameter 3
-        `);
-    const rows = stmt.all(chatJid, limit, offset) as any[];
+            LIMIT ?
+            OFFSET ?`,
+      [chatJid, limit, offset],
+    ) as any[];
     return rows.map(rowToMessage);
   } catch (error) {
     console.error("Error getting messages:", error);
@@ -248,8 +255,7 @@ export function getChats(
     sql += ` LIMIT ? OFFSET ?`;
     params.push(limit, offset);
 
-    const stmt = db.prepare(sql);
-    const rows = stmt.all(...params) as any[];
+    const rows = db.all(sql, params) as any[];
     return rows.map(rowToChat);
   } catch (error) {
     console.error("Error getting chats:", error);
@@ -279,11 +285,10 @@ export function getChat(
                 }
             FROM chats c
             LEFT JOIN contacts ct ON c.jid = ct.jid
-            WHERE c.jid = ? -- Positional parameter 1
+            WHERE c.jid = ?
         `;
 
-    const stmt = db.prepare(sql);
-    const row = stmt.get(jid) as any | undefined;
+    const row = db.get(sql, [jid]) as any | null;
     return row ? rowToChat(row) : null;
   } catch (error) {
     console.error("Error getting chat:", error);
@@ -304,13 +309,13 @@ export function getMessagesAround(
   } = { before: [], target: null, after: [] };
 
   try {
-    const targetStmt = db.prepare(`
-             SELECT m.*, c.name as chat_name
+    const targetRow = db.get(
+      `SELECT m.*, c.name as chat_name
              FROM messages m
              JOIN chats c ON m.chat_jid = c.jid
-             WHERE m.id = ? -- Positional parameter 1
-        `);
-    const targetRow = targetStmt.get(messageId) as any | undefined;
+             WHERE m.id = ?`,
+      [messageId],
+    ) as any | null;
 
     if (!targetRow) {
       return result;
@@ -319,30 +324,26 @@ export function getMessagesAround(
     const targetTimestamp = result.target.timestamp.toISOString();
     const chatJid = result.target.chat_jid;
 
-    const beforeStmt = db.prepare(`
-            SELECT m.*, c.name as chat_name
+    const beforeRows = db.all(
+      `SELECT m.*, c.name as chat_name
             FROM messages m
             JOIN chats c ON m.chat_jid = c.jid
-            WHERE m.chat_jid = ? AND m.timestamp < ? -- Positional params 1, 2
+            WHERE m.chat_jid = ? AND m.timestamp < ?
             ORDER BY m.timestamp DESC
-            LIMIT ?                                  -- Positional param 3
-        `);
-    const beforeRows = beforeStmt.all(
-      chatJid,
-      targetTimestamp,
-      before,
+            LIMIT ?`,
+      [chatJid, targetTimestamp, before],
     ) as any[];
     result.before = beforeRows.map(rowToMessage).reverse();
 
-    const afterStmt = db.prepare(`
-            SELECT m.*, c.name as chat_name
+    const afterRows = db.all(
+      `SELECT m.*, c.name as chat_name
             FROM messages m
             JOIN chats c ON m.chat_jid = c.jid
-            WHERE m.chat_jid = ? AND m.timestamp > ? -- Positional params 1, 2
+            WHERE m.chat_jid = ? AND m.timestamp > ?
             ORDER BY m.timestamp ASC
-            LIMIT ?                                  -- Positional param 3
-        `);
-    const afterRows = afterStmt.all(chatJid, targetTimestamp, after) as any[];
+            LIMIT ?`,
+      [chatJid, targetTimestamp, after],
+    ) as any[];
     result.after = afterRows.map(rowToMessage);
 
     return result;
@@ -354,23 +355,22 @@ export function getMessagesAround(
 
 export function searchDbForContacts(
   query: string,
-  limit: number = 20
+  limit: number = 20,
 ): { jid: string; name: string | null }[] {
   const db = getDb();
   try {
     const pattern = `%${query}%`;
 
-    const stmt = db.prepare(`
-      SELECT
+    const rows = db.all(
+      `SELECT
         jid,
         COALESCE(name, notify, phone_number, jid) AS display_name
       FROM contacts
       WHERE
         LOWER(COALESCE(name, notify, phone_number, jid)) LIKE LOWER(?)
-      LIMIT ?
-    `);
-
-    const rows = stmt.all(pattern, limit) as {
+      LIMIT ?`,
+      [pattern, limit],
+    ) as {
       jid: string;
       display_name: string | null;
     }[];
@@ -400,7 +400,7 @@ export function searchMessages(
             FROM messages m
             JOIN chats c ON m.chat_jid = c.jid
             LEFT JOIN contacts ct ON c.jid = ct.jid
-            WHERE LOWER(m.content) LIKE LOWER(?) -- Param 1: searchPattern
+            WHERE LOWER(m.content) LIKE LOWER(?)
         `;
     const params: (string | number | null)[] = [searchPattern];
 
@@ -415,8 +415,7 @@ export function searchMessages(
     sql += ` OFFSET ?`;
     params.push(offset);
 
-    const stmt = db.prepare(sql);
-    const rows = stmt.all(...params) as any[];
+    const rows = db.all(sql, params) as any[];
     return rows.map(rowToMessage);
   } catch (error) {
     console.error("Error searching messages:", error);
@@ -429,7 +428,7 @@ export function closeDatabase(): void {
     try {
       dbInstance.close();
       dbInstance = null;
-      console.log("Database connection closed.");
+      console.error("Database connection closed.");
     } catch (error) {
       console.error("Error closing database:", error);
     }
@@ -444,21 +443,20 @@ export function storeContact(contact: {
 }): void {
   const db = getDb();
   try {
-    const stmt = db.prepare(`
-      INSERT INTO contacts (jid, name, notify, phone_number)
-      VALUES (@jid, @name, @notify, @phone_number)
+    db.run(
+      `INSERT INTO contacts (jid, name, notify, phone_number)
+      VALUES (?, ?, ?, ?)
       ON CONFLICT(jid) DO UPDATE SET
         name = COALESCE(excluded.name, name),
         notify = COALESCE(excluded.notify, notify),
-        phone_number = COALESCE(excluded.phone_number, phone_number)
-    `);
-
-    stmt.run({
-      jid: contact.jid,
-      name: contact.name ?? null,
-      notify: contact.notify ?? null,
-      phone_number: contact.phoneNumber ?? null,
-    });
+        phone_number = COALESCE(excluded.phone_number, phone_number)`,
+      [
+        contact.jid,
+        contact.name ?? null,
+        contact.notify ?? null,
+        contact.phoneNumber ?? null,
+      ],
+    );
   } catch (error) {
     console.error("Error storing contact:", error);
   }
